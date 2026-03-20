@@ -68,3 +68,8 @@ appsettings.*.json
 # Other
 *.db
 *.sqlite
+
+# Environment variables and secrets
+.env
+.env.local
+.env.*.local
