@@ -1,238 +1,78 @@
-# MyTelegramCleaner
+# TelegramChannelManager
 
-A .NET console application to identify and manage archived channels in your Telegram account.
+A console application for safely analyzing archived and non-archived Telegram channels and preparing links for possible future rejoining.
 
-## Features
+## Implemented
 
-- 🔍 **Scan All Archived Channels**: Automatically discovers all channels in your Telegram "Archived" folder
-- 📝 **Export Channel List**: Saves channel names and links to `archived_channels_links.txt`
-- 🗑️ **Optional Cleanup**: Leave/remove archived channels from your account (can be enabled by uncommenting code)
-- 🔐 **Direct API Access**: Uses WTelegramClient for secure Telegram Client API integration
+- Authenticates with WTelegramClient using process environment variables and `.env` / `.env.local` files.
+- Loads dialogs separately from Telegram's main folder (`folder_id: 0`) and standard Archive folder (`folder_id: 1`).
+- Writes channels with public usernames to `non_archived_channels_links.txt` and `archived_channels_links.txt`, respectively.
+- Writes channels without public usernames, including their IDs, to `non_archived_channels_without_links.txt` and `archived_channels_without_links.txt`, respectively. These lists are informational; private invite links are not requested or saved.
+- Creates `channels_activity_report.csv` with each channel's folder, activity group, ID, public link when available, membership date, last message date when available, and Telegram's unread-message count.
+- Uses `TELEGRAM_DEVICE_NAME` as the Telegram device label when configured (maximum 64 characters); otherwise it generates a label from the app name, OS architecture, and persistent random installation ID. This label identifies the client session for the account owner; it is descriptive metadata, not proof of who is using the account. New authorization sessions use app version `1.0.0`; the system description includes the runtime OS description and .NET version. The session is stored persistently under the user's local application-data directory (`TelegramChannelManager/WTelegram.session`) with owner-only permissions on Unix-like systems. An existing session from the older app-data directory is migrated automatically. Telegram captures device metadata at authorization time; revoke the existing session in Telegram Devices and sign in again for a changed label to appear.
+- Groups activity by the last message available in the dialog: last 6 months, 6-12 months, 1+ year, or unknown. The report's `membership_date_utc` is Telegram's channel date field; for current members this may indicate when you joined, not when the channel was created.
+- The unread count is Telegram's current unread-message count; it is not a count of all channel posts or a reliable measure of when you last opened the channel.
+- Reports Telegram API/authentication, network, configuration, and file I/O errors to stderr and exits with a non-zero code on failure.
+- Repeated message entries in Telegram's dialog response are deduplicated by channel and message ID before building the activity report.
+- Prompts for the verification code on a separate console line, and writes WTelegram log messages to stderr so they do not overwrite the prompt.
+- Writes timestamped, leveled application and Telegram logs to `TelegramChannelManager.log` under the user's local application-data directory. Each log file is limited to 5 MiB; when reached, it is archived with a UTC timestamp. Up to 100 log files are retained in total (active plus archives); only the oldest archives are removed after exceeding that count. Console verbosity is controlled by `TELEGRAMCHANNELMANAGER_LOG_LEVEL`: `quiet` shows errors only, `normal` (default) shows warnings, errors, and summaries, and `debug` shows all levels.
+- Prints progress, output file locations, and summary counts; individual channel names, links, and IDs are not printed to the console.
+- Does not leave channels or send messages to Telegram.
 
-## Prerequisites
+## Repository naming
 
-- [.NET 10.0 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) or later
-- A Telegram account
-- Telegram API credentials from [my.telegram.org](https://my.telegram.org)
-  - `api_id`: Your application's API identifier
-  - `api_hash`: Your application's API hash
-  - Phone number associated with your Telegram account
+The recommended GitHub repository name is `TelegramChannelManager`. Renaming the GitHub repository is a separate operation in repository settings; this local checkout continues using its configured remote until that is changed.
 
-## Installation & Setup
+## Planned
 
-### 1. Clone the Repository
-```bash
-git clone <repository-url>
-cd MyTelegramCleaner
-```
+- Investigate whether invite links can be safely retrieved and stored for private channels without public usernames.
+- Add a cleanup mode that leaves only channels whose return links were saved beforehand; skip every channel without a saved link. The first run remains analysis-only.
+- Require confirmation before leaving channels, and keep per-channel results so partial runs can be reviewed or resumed.
+- Optionally send the report or file to a configured Telegram chat. For now, the output files can be sent manually.
+- Expand the inventory to groups and other dialog types if needed.
 
-### 2. Set Environment Variables
+## Recommended cleanup workflow
 
-The application automatically loads credentials from `.env` and `.env.local` at startup.
+1. Run the analysis to create separate linked and linkless lists for archived and non-archived channels.
+2. Review the lists and keep a backup of the generated files.
+3. In a future cleanup run, consider only channels whose return links are already present in the saved link list.
+4. Skip every channel without a saved link. Channels without public usernames are listed separately for review; private invite-link handling is a later phase.
+5. Before leaving any selected channel, show the candidates and request explicit confirmation. Sending the lists to Telegram is optional and can be done manually.
 
-#### Option A: Using `.env.local` (Recommended for local secrets)
+## Requirements
 
-1. Copy the template:
-```bash
+- .NET 11 SDK or newer.
+- Telegram API credentials from [my.telegram.org](https://my.telegram.org).
+
+## Configuration
+
+Copy the template and fill in your credentials:
+
+```sh
 cp .env.example .env.local
 ```
 
-2. Edit `.env.local` with your credentials:
-```dotenv
-TELEGRAM_API_ID=your_api_id
-TELEGRAM_API_HASH=your_api_hash
-TELEGRAM_PHONE=+1234567890
-```
+Set `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_PHONE`. `.env.local` is ignored by Git. Precedence is process environment variables first, followed by `.env.local`, then `.env`.
 
-3. Run the app normally:
-```bash
-dotnet run
-```
+Optionally set `TELEGRAM_DEVICE_NAME` to a recognizable label such as `TelegramChannelManager - Personal account`. Do not include your phone number or other sensitive information; this label is visible in Telegram's Devices list.
 
-#### Option B: Using `.env` for shared defaults
+## Run
 
-Use `.env` when you want non-secret or team-shared defaults, and keep real credentials in `.env.local`.
-When both files exist, `.env.local` overrides `.env`.
-
-```dotenv
-# .env
-TELEGRAM_API_ID=shared_default_if_needed
-```
-
-#### Option C: Direct Environment Variables
-
-**macOS/Linux (bash/zsh):**
-```bash
-export TELEGRAM_API_ID="your_api_id"
-export TELEGRAM_API_HASH="your_api_hash"
-export TELEGRAM_PHONE="+1234567890"
-dotnet run
-```
-
-**Windows (PowerShell):**
-```powershell
-$env:TELEGRAM_API_ID = "your_api_id"
-$env:TELEGRAM_API_HASH = "your_api_hash"
-$env:TELEGRAM_PHONE = "+1234567890"
-dotnet run
-```
-
-**Windows (Command Prompt):**
-```cmd
-set TELEGRAM_API_ID=your_api_id
-set TELEGRAM_API_HASH=your_api_hash
-set TELEGRAM_PHONE=+1234567890
-dotnet run
-```
-
-#### File Purpose Reference
-- **`.env.example`**: Template for developers (safe to commit)
-- **`.env`**: Optional shared defaults loaded automatically
-- **`.env.local`**: Your local credentials and overrides (in `.gitignore`, NOT committed)
-
-#### Precedence
-1. Existing process environment variables
-2. `.env.local`
-3. `.env`
-
-Get your credentials from [my.telegram.org](https://my.telegram.org)
-
-### 3. Build the Project
-```bash
+```sh
 dotnet build
+dotnet run --project src/TelegramChannelManager.Cli/TelegramChannelManager.Cli.csproj
 ```
 
-## Usage
+The four channel lists and `channels_activity_report.csv` are written to the user's local application-data directory under `TelegramChannelManager/Reports` and replaced on each run. Back up previous output if needed. This keeps private account reports outside the repository.
 
-### Run the Application
-```bash
-dotnet run
-```
+## Why channel removal is risky
 
-### What Happens
-1. **Authentication**: The app connects to Telegram and logs in with your credentials
-2. **Scanning**: Fetches all your dialogs (chats, channels, groups)
-3. **Filtering**: Identifies channels in your "Archived" folder
-4. **Export**: Saves a list of archived channels to `archived_channels_links.txt`
-5. **Output**: Displays each archived channel in the console
+Leaving a channel removes it from the account. Access afterwards may depend on its public username or a valid invite link; a private channel ID alone is not enough to rejoin. Enabling leave calls by uncommenting code could therefore cause loss of access without a reliable way back. Any future leave feature must verify that a return link has been saved, exclude channels without one, and ask for explicit confirmation.
 
-### Example Output
-```
-Архивированный канал: MyOldChannel — https://t.me/myoldchannel
-Архивированный канал: PrivateChannel — ID: 1234567890 (приватный канал)
-```
+The WTelegram session file contains authentication data equivalent to an active login. The application stores it outside the repository, restricts Unix file permissions to the current user, and reuses it across runs. Do not share or commit it. Use Telegram's Devices settings to revoke the session if it is no longer needed or you do not recognize it.
 
-Output file (`archived_channels_links.txt`):
-```
-MyOldChannel: https://t.me/myoldchannel
-PrivateChannel: ID: 1234567890 (приватный канал)
-```
+The log file is also stored outside the repository and may contain diagnostic details. Review it before sharing. Verification codes and API credentials are not intentionally logged.
 
-## Advanced Usage
+## Returning to a private channel without a link
 
-### Enable Channel Removal
-To automatically leave/remove archived channels, uncomment the following lines in `Program.cs`:
-
-```csharp
-//await client.LeaveChannel(channel);
-//Console.WriteLine($"Сохранено и удалено: {channel.title}");
-```
-
-Change to:
-```csharp
-await client.LeaveChannel(channel);
-Console.WriteLine($"Сохранено и удалено: {channel.title}");
-```
-
-**⚠️ Warning**: This action is permanent and cannot be undone. Use with caution!
-
-## ⚠️ Security Notes
-
-**Current Implementation** ✅:
-- API credentials are loaded from environment variables
-- Credentials are **never stored** in source code
-- Application will fail fast with clear error messages if credentials are missing
-- Safe for version control and collaborative development
-
-**Best Practices Applied**:
-- ✅ Environment variables for sensitive data
-- ✅ Null-coalescing with meaningful error messages
-- ✅ `.env` file support (use with `.gitignore`)
-
-**Additional Security Recommendations**:
-- Add `.env` to `.gitignore` to prevent accidental commits:
-  ```bash
-  echo ".env" >> .gitignore
-  ```
-- Use a `.env.example` file as a template for other developers
-- In production, use secure secret management systems (AWS Secrets Manager, Azure Key Vault, etc.)
-- Rotate API credentials regularly if compromised
-
-## Limitations
-
-- Only processes channels (not groups or regular chats)
-- Excludes supergroups/megagroups
-- Targets the "Archived" filter specifically (ID: 1)
-- No error handling for network failures or rate limits
-- Single-purpose tool (focused on archived channels)
-
-## Future Enhancements
-
-- [ ] Configuration file support for credentials
-- [ ] Custom filter selection (process other folders)
-- [ ] Batch operations with progress tracking
-- [ ] Error handling and retry logic
-- [ ] Logging framework for audit trails
-- [ ] Multi-criteria filtering (by activity, size, type)
-
-## Troubleshooting
-
-### Authentication Fails
-- Verify your API credentials at [my.telegram.org](https://my.telegram.org)
-- Ensure your phone number format is correct (include country code, e.g., `+1234567890`)
-- Check internet connection
-
-### No Channels Found
-- Verify you have archived channels in your Telegram account
-- Ensure "Archived" folder exists
-- Try manually archiving a test channel and run again
-
-### Application Crashes
-- Check console output for error messages
-- Verify .NET 10.0 is installed: `dotnet --version`
-- Rebuild the project: `dotnet clean && dotnet build`
-
-## Project Structure
-
-```
-MyTelegramCleaner/
-├── MyTelegramCleaner.csproj        # Project configuration with NuGet packages
-├── Program.cs                       # Single-file application logic
-└── archived_channels_links.txt      # Generated output (created on first run)
-```
-
-## Dependencies
-
-- **WTelegramClient** v4.4.2 - Telegram Client API wrapper for .NET
-- **.NET 10.0** - Modern C# runtime
-
-## License
-
-[Add your license here, e.g., MIT, GPL, etc.]
-
-## Support
-
-For issues or questions:
-1. Check the [Troubleshooting](#troubleshooting) section
-2. Review the [AGENTS.md](AGENTS.md) file for technical details (for developers)
-3. Open an issue on GitHub
-
-## Language Support
-
-This application includes Russian language comments and output. You can customize console messages in `Program.cs` as needed.
-
----
-
-**Last Updated**: March 2026  
-**Status**: Active Development
-
+Forwarding or saving a post does not create a rejoin link. After leaving a private channel, you may be unable to open its post or rejoin without an invite from an administrator/member. Keep a valid invite link or obtain a new invitation before leaving; this project does not currently generate private invite links.

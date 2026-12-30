@@ -1,115 +1,37 @@
-# AGENTS.md - MyTelegramCleaner
+# Developer Notes
 
-## Project Overview
-**MyTelegramCleaner** is a .NET console application that helps users manage Telegram archived channels by identifying and optionally removing them. It leverages the Telegram Client API through the WTelegramClient library to programmatically interact with Telegram accounts.
+## Purpose
 
-## Architecture & Core Components
+Prepare return-link lists for archived and non-archived Telegram channels before considering account cleanup. The initial run is analysis-only and must not leave any channel.
 
-### Main Application Flow
-- **Entry Point**: `Program.cs` - Single-file console application with the complete implementation
-- **Authentication**: Loads credentials from process environment, `.env`, and `.env.local` before creating the Telegram client
-- **Telegram Client**: Initialized via `WTelegram.Client` with a Config delegate that provides credentials
-- **Key Operations**:
-  1. Login/authentication via `client.LoginUserIfNeeded()`
-  2. Fetch all dialogs (chats, channels, groups) via `client.Messages_GetAllDialogs()`
-  3. Retrieve dialog filters to identify archived chats via `client.Messages_GetDialogFilters()`
-  4. Export archived channel links to `archived_channels_links.txt`
-  5. Optional channel removal via commented `client.LeaveChannel()` API
+## Current behavior
 
-### Telegram API Integration
-- **Library**: WTelegramClient v4.4.2 (NuGet dependency)
-- **Namespace**: `WTelegram` and `TL` (Telegram Low-level types)
-- **Key Patterns**:
-  - `Client` object manages connection and API calls
-  - Dialogs accessed as dictionary of chats (`dialogs.chats.Values`)
-  - Archive filter detection is `DialogFilter`-specific: `df.Title?.ToString() == "Archived" || df.ID == 1`
-  - Archive membership is checked against `DialogFilter.pinned_peers`
-  - Channel detection uses `chat is Channel channel`
+- `src/TelegramChannelManager.Cli/Program.cs` loads credentials from process environment, `.env`, and `.env.local`, in that precedence order (with `.env.local` overriding `.env`).
+- It requests dialogs separately from Telegram's main folder (`folder_id: 0`) and Archive folder (`folder_id: 1`), then filters channels from each result.
+- Main-folder channels with public usernames are written to `non_archived_channels_links.txt`; those without public usernames are written with IDs to `non_archived_channels_without_links.txt`.
+- Archived channels with public usernames are written to `archived_channels_links.txt`; those without public usernames are written with IDs to `archived_channels_without_links.txt`. No private invite links are requested in this phase.
+- `channels_activity_report.csv` contains folder, activity group, channel name/ID/link, Telegram's membership date field, last available message date, and unread-message count. Membership date must not be described as channel creation date for current members. Unread count is Telegram's current unread-message count, not a count of all posts or a reliable last-opened timestamp.
+- All generated reports are written under the user's local application-data directory in `TelegramChannelManager/Reports`, outside the repository.
+- New sessions use `TELEGRAM_DEVICE_NAME` when set (up to 64 characters), otherwise a generated label from architecture and a persistent random installation ID; app version is `1.0.0` and the system description includes OS/.NET details. The label is descriptive, not account identity verification. The session is persisted in the user's local application-data directory, with owner-only Unix permissions; migrate a prior session from the old app-data or build directory if present.
+- Verification-code prompts are printed on a separate line. Application and WTelegram logs are timestamped and leveled in a persistent local log file; each file is limited to 5 MiB and up to 100 active/archive log files are retained, pruning only the oldest archives over the limit. Console verbosity is controlled by `TELEGRAMCHANNELMANAGER_LOG_LEVEL` (`quiet`, `normal`, `debug`). Do not log verification codes or credentials.
+- Deduplicate dialog messages by `(channel ID, message ID)` before lookup because Telegram may include duplicate entries.
+- The console reports progress, output file locations, and summary counts; individual channel names, links, and IDs are not printed.
+- Failures in Telegram RPC/auth, sockets/network, configuration, and file I/O are reported to stderr; process exit code is non-zero.
+- No channel leave operation or Telegram message sending is performed.
 
-## Critical Developer Workflows
+## Safety requirements for future cleanup
 
-### Building & Running
-```bash
-# Restore dependencies and build
-dotnet build
+Never leave a channel unless a usable return link has already been saved. Skip channels without a link, including private channels until their invite-link workflow has been designed. Show the candidates and require explicit confirmation. Persist per-channel outcomes so a partial run can be understood and safely resumed. Do not rely on `DialogFilter.pinned_peers` as folder membership; fetch the dialogs by folder ID instead.
 
-# Run the application
-dotnet run
+Cleanup sequence: first run is report-only; manually review and back up the file; a later cleanup run may consider only channels whose return links already exist in the saved list. Channels without links are skipped. Sending the file to Telegram is optional and can remain a manual step.
+
+## Build and run
+
+```sh
+dotnet build TelegramChannelManager.slnx
+dotnet run --project src/TelegramChannelManager.Cli/TelegramChannelManager.Cli.csproj
 ```
 
-### Authentication Setup
-- Credentials are loaded from environment variables: `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_PHONE`
-- `Program.cs` auto-loads `.env` first and `.env.local` second; `.env.local` overrides `.env`
-- Application throws descriptive `InvalidOperationException` if any credential is missing
-- **Security**: No credentials are hardcoded in source code
-- Uses null-coalescing operator (`??`) with `throw` to fail fast with clear error messages
+Target framework and WTelegramClient version are configured in `src/TelegramChannelManager.Cli/TelegramChannelManager.Cli.csproj`.
 
-### Output
-- Results written to `archived_channels_links.txt` in the working directory
-- Console logs provide real-time feedback on processed channels
-
-## Project-Specific Conventions & Patterns
-
-### Code Style
-- **Language**: C# with nullable reference types enabled (`<Nullable>enable</Nullable>`)
-- **Implicit Usings**: Enabled for standard .NET namespaces
-- **Target Framework**: .NET 10.0
-
-### API Usage Pattern
-- Async/await throughout: `await client.LoginUserIfNeeded()`
-- Dispose pattern with `await using` for resource cleanup
-- Null-coalescing operator for optional properties: `channel.username ?? fallback`
-- Ternary expressions for conditional logic
-
-### Data Flow
-```
-[Telegram Client] 
-  ↓ (LoginUserIfNeeded)
-[Authenticate User]
-  ↓ (Messages_GetAllDialogs)
-[Retrieve All Dialogs]
-  ↓ (Messages_GetDialogFilters)
-[Identify Archive Filter]
-  ↓ (Filter by Channel Type & Archive Status)
-[Export Archived Channels]
-  ↓ (Optional: LeaveChannel)
-[Output File + Console Logs]
-```
-
-## Integration Points & External Dependencies
-
-### External APIs
-- **Telegram Bot API**: Via WTelegramClient library
-- **Dialog Filters**: Custom Telegram feature to organize chats into folders (archive, custom categories)
-
-### File I/O
-- Single output file: `archived_channels_links.txt` 
-- Format: `{ChannelTitle}: {PublicLink or PrivateID}`
-
-## Development Considerations
-
-### Known Limitations
-1. **No Error Handling**: Missing try-catch for network failures, API rate limits, authentication errors
-2. **Commented Deletion Logic**: `LeaveChannel()` calls are commented out; uncomment to enable removal
-3. **Single Purpose**: Currently targets archived channels only; extensible for other filter types
-4. **No Retry Logic**: Failed API calls don't automatically retry
-
-### Extension Points
-- Parameterize filter selection (currently hardcoded "Archived" or ID 1)
-- Add configuration for output path or additional folders beyond archive
-- Implement logging framework for audit trails
-- Add batch operation support with progress tracking
-- Support filtering by multiple criteria (channel type, size, activity)
-
-## File Structure
-```
-MyTelegramCleaner/
-├── MyTelegramCleaner.csproj        # Project file with NuGet dependencies
-├── Program.cs                       # Single file with all logic
-└── archived_channels_links.txt      # Generated output
-```
-
-## Key Dependencies
-- **WTelegramClient** v4.4.2: Provides Telegram Client API access
-- **.NET Runtime** 10.0: Modern C# language features and async support
-
+The GitHub repository is currently `asoliev/MyTelegramCleaner`; the recommended repository name is `TelegramChannelManager`. Rename the remote repository in GitHub settings before changing the local `origin` URL.
