@@ -24,6 +24,7 @@ try
     {
         "api_id" => Environment.GetEnvironmentVariable("TELEGRAM_API_ID") ?? throw new InvalidOperationException("TELEGRAM_API_ID is not set. Configure it in process environment, .env, or .env.local."),
         "api_hash" => Environment.GetEnvironmentVariable("TELEGRAM_API_HASH") ?? throw new InvalidOperationException("TELEGRAM_API_HASH is not set. Configure it in process environment, .env, or .env.local."),
+        "user_id" => "-1",
         "phone_number" => GetPhoneNumber(),
         "verification_code" => ReadConsoleValue("Enter verification code:"),
         "first_name" => ReadConsoleValue("Enter first name to complete Telegram account registration:"),
@@ -160,9 +161,7 @@ static async Task AnalyzeChannelAsync(Client client, RunLogger logger)
     Console.WriteLine("Scanning accessible channel history to count posts and detect duplicate text/captions.");
     var analysis = await AnalyzeChannelHistoryAsync(client, peer);
     Console.WriteLine($"Channel: {selected.Channel.title}");
-    Console.WriteLine(analysis.HasTelegramTotal
-        ? $"Posts reported by Telegram: {analysis.PostCount}"
-        : $"Posts found in accessible history: {analysis.PostCount}");
+    Console.WriteLine($"Posts found in accessible history: {analysis.PostCount}");
     if (analysis.DuplicateGroups.Count == 0)
     {
         Console.WriteLine("No repeated text posts were found in the accessible history.");
@@ -174,30 +173,23 @@ static async Task AnalyzeChannelAsync(Client client, RunLogger logger)
         Console.WriteLine($"  Post IDs: {string.Join(", ", group.MessageIds)}");
 }
 
-static async Task<(int PostCount, bool HasTelegramTotal, List<(string Hash, List<int> MessageIds)> DuplicateGroups)> AnalyzeChannelHistoryAsync(
+static async Task<(int PostCount, List<(string Hash, List<int> MessageIds)> DuplicateGroups)> AnalyzeChannelHistoryAsync(
     Client client,
     InputPeerChannel peer)
 {
     const int pageSize = 100;
     int offsetId = 0;
-    int? reportedTotal = null;
     var postsByHash = new Dictionary<string, List<int>>(StringComparer.Ordinal);
     var processedMessageIds = new HashSet<int>();
 
     while (true)
     {
         var history = await client.Messages_GetHistory(peer, offsetId, default, 0, pageSize, 0, 0, 0);
-        reportedTotal ??= history switch
-        {
-            Messages_MessagesSlice slice => slice.count,
-            Messages_ChannelMessages channelMessages => channelMessages.count,
-            _ => null
-        };
-        Message[] messages = history.Messages.OfType<Message>().ToArray();
-        if (messages.Length == 0)
+        MessageBase[] pageMessages = history.Messages;
+        if (pageMessages.Length == 0)
             break;
 
-        foreach (Message message in messages)
+        foreach (Message message in pageMessages.OfType<Message>())
         {
             if (!processedMessageIds.Add(message.id))
                 continue;
@@ -212,8 +204,8 @@ static async Task<(int PostCount, bool HasTelegramTotal, List<(string Hash, List
             ids.Add(message.id);
         }
 
-        int oldestId = messages.Min(message => message.id);
-        if (messages.Length < pageSize || oldestId <= 0 || (offsetId > 0 && oldestId >= offsetId))
+        int oldestId = pageMessages.Min(message => message.ID);
+        if (pageMessages.Length < pageSize || oldestId <= 0 || (offsetId > 0 && oldestId >= offsetId))
             break;
         offsetId = oldestId;
     }
@@ -222,7 +214,7 @@ static async Task<(int PostCount, bool HasTelegramTotal, List<(string Hash, List
         .Where(item => item.Value.Count > 1)
         .Select(item => (item.Key, item.Value))
         .ToList();
-    return (reportedTotal ?? processedMessageIds.Count, reportedTotal.HasValue, duplicateGroups);
+    return (processedMessageIds.Count, duplicateGroups);
 }
 
 static async Task PrintCurrentSessionInfoAsync(Client client)
@@ -250,8 +242,8 @@ static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] FindChannels(
     string identifier)
 {
     string value = identifier.Trim();
-    if (value.StartsWith("https://t.me/", StringComparison.OrdinalIgnoreCase))
-        value = value["https://t.me/".Length..].TrimEnd('/');
+    if (TryGetPublicUsernameFromLink(value, out string username))
+        value = username;
     if (value.StartsWith('@'))
         value = value[1..];
 
@@ -260,6 +252,28 @@ static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] FindChannels(
         : channels.Where(entry =>
             string.Equals(entry.Channel.username, value, StringComparison.OrdinalIgnoreCase) ||
             string.Equals(entry.Channel.title, value, StringComparison.OrdinalIgnoreCase)).ToArray();
+}
+
+static bool TryGetPublicUsernameFromLink(string input, out string username)
+{
+    username = "";
+    string candidate = input;
+    if (candidate.StartsWith("t.me/", StringComparison.OrdinalIgnoreCase) ||
+        candidate.StartsWith("telegram.me/", StringComparison.OrdinalIgnoreCase))
+        candidate = $"https://{candidate}";
+
+    if (!Uri.TryCreate(candidate, UriKind.Absolute, out Uri? uri) ||
+        uri.Scheme is not ("http" or "https") ||
+        uri.Host is not ("t.me" or "www.t.me" or "telegram.me" or "www.telegram.me"))
+        return false;
+
+    string[] segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+    int usernameIndex = segments.Length > 0 && segments[0].Equals("s", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+    if (segments.Length <= usernameIndex)
+        return false;
+
+    username = segments[usernameIndex];
+    return username.Length > 0 && !username.StartsWith('+') && !username.Equals("joinchat", StringComparison.OrdinalIgnoreCase);
 }
 
 static async Task ExportChannelListsAsync(Client client, RunLogger logger)
@@ -306,9 +320,10 @@ static string GetDisplayName(User user)
 static string GetPhoneNumber()
 {
     string? phoneNumber = Environment.GetEnvironmentVariable("TELEGRAM_PHONE");
-    return string.IsNullOrWhiteSpace(phoneNumber)
-        ? ReadConsoleValue("Enter your Telegram phone number with country code:")
-        : phoneNumber;
+    if (!string.IsNullOrWhiteSpace(phoneNumber))
+        return phoneNumber;
+
+    return ReadConsoleValue("Enter your Telegram phone number with country code:");
 }
 
 static bool IsSessionAuthenticationError(string message) =>
@@ -323,9 +338,9 @@ static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] GetChannelsInF
         .OfType<Channel>()
         .ToDictionary(channel => channel.id);
     var messagesByChannelAndId = dialogs.messages
-        .OfType<Message>()
-        .Where(message => message.peer_id is PeerChannel)
-        .GroupBy(message => (((PeerChannel)message.peer_id).channel_id, message.id))
+        .OfType<MessageBase>()
+        .Where(message => message.Peer is PeerChannel)
+        .GroupBy(message => (((PeerChannel)message.Peer).channel_id, message.ID))
         .ToDictionary(group => group.Key, group => group.First());
 
     return dialogs.dialogs
@@ -338,7 +353,7 @@ static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] GetChannelsInF
                 return ((Channel Channel, Dialog Dialog, DateTime? LastPostDate)?)null;
 
             DateTime? lastPostDate = messagesByChannelAndId.TryGetValue((peer.channel_id, dialog.top_message), out var message)
-                ? message.date
+                ? message.Date
                 : null;
             return (channel, dialog, lastPostDate);
         })
@@ -484,9 +499,20 @@ static string PrepareSessionPath()
     SecureSessionDirectory(applicationDataDirectory);
 
     string sessionPath = Path.Combine(applicationDataDirectory, "WTelegram.session");
-    string legacySessionPath = Path.Combine(AppContext.BaseDirectory, "WTelegram.session");
-    if (!File.Exists(sessionPath) && File.Exists(legacySessionPath))
-        File.Move(legacySessionPath, sessionPath);
+    string[] legacySessionPaths =
+    [
+        Path.Combine(Directory.GetCurrentDirectory(), "WTelegram.session"),
+        Path.Combine(AppContext.BaseDirectory, "WTelegram.session")
+    ];
+    if (!File.Exists(sessionPath))
+    {
+        string? legacySessionPath = legacySessionPaths
+            .Select(Path.GetFullPath)
+            .Distinct(StringComparer.Ordinal)
+            .FirstOrDefault(File.Exists);
+        if (legacySessionPath is not null)
+            File.Move(legacySessionPath, sessionPath);
+    }
 
     if (File.Exists(sessionPath))
         SecureSessionFile(sessionPath);

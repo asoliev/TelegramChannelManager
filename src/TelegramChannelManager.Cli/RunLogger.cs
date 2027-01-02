@@ -24,6 +24,7 @@ internal sealed class RunLogger : IDisposable
 
     private readonly string _logPath;
     private readonly ConsoleVerbosity _verbosity;
+    private readonly object _sync = new();
     private StreamWriter _writer;
 
     public RunLogger(string logPath, ConsoleVerbosity verbosity)
@@ -58,25 +59,33 @@ internal sealed class RunLogger : IDisposable
         Write(mappedLevel, $"Telegram: {message}");
     }
 
-    public void Dispose() => _writer.Dispose();
+    public void Dispose()
+    {
+        lock (_sync)
+            _writer.Dispose();
+    }
 
     private void Write(LogLevel level, string message)
     {
         string line = $"{DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)} [{level.ToString().ToUpperInvariant()}] {message}";
-        long lineSize = Encoding.UTF8.GetByteCount(line) + Encoding.UTF8.GetByteCount(Environment.NewLine);
-        if (_writer.BaseStream.Length + lineSize > MaxFileSizeBytes)
+        lock (_sync)
         {
-            _writer.Dispose();
-            RotateCurrentLog();
-            _writer = OpenWriter();
-        }
+            long lineSize = Encoding.UTF8.GetByteCount(line) + Encoding.UTF8.GetByteCount(Environment.NewLine);
+            if (_writer.BaseStream.Length + lineSize > MaxFileSizeBytes)
+            {
+                _writer.Flush();
+                _writer.Dispose();
+                RotateCurrentLog();
+                _writer = OpenWriter();
+            }
 
-        _writer.WriteLine(line);
+            _writer.WriteLine(line);
 
-        if (ShouldWriteToConsole(level))
-        {
-            TextWriter output = level == LogLevel.Error ? Console.Error : Console.Out;
-            output.WriteLine(line);
+            if (ShouldWriteToConsole(level))
+            {
+                TextWriter output = level == LogLevel.Error ? Console.Error : Console.Out;
+                output.WriteLine(line);
+            }
         }
     }
 
@@ -103,7 +112,6 @@ internal sealed class RunLogger : IDisposable
 
     private void RotateCurrentLog()
     {
-        _writer.Flush();
         string timestamp = DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmssfff'Z'", CultureInfo.InvariantCulture);
         string archivePath = $"{_logPath}.old.{timestamp}";
         int collisionIndex = 1;
