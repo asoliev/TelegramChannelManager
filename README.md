@@ -1,11 +1,14 @@
 # TelegramChannelManager
 
-A console application for safely analyzing archived and non-archived Telegram channels and preparing links for possible future rejoining.
+A console application for interactively analyzing specific Telegram channels and preparing links for possible future rejoining.
 
 ## Implemented
 
 - Authenticates with WTelegramClient using process environment variables and `.env` / `.env.local` files.
-- Loads dialogs separately from Telegram's main folder (`folder_id: 0`) and standard Archive folder (`folder_id: 1`).
+- Starts with an interactive menu instead of exporting all channels immediately. Analyze a selected channel to get its post count and find repeated text/captions in one history scan, or optionally export channel lists and activity reports.
+- Loads dialogs separately from Telegram's main folder (`folder_id: 0`) and standard Archive folder (`folder_id: 1`) when needed.
+- Authentication happens before the menu because a signed-in account is required for every menu action. Displays the Telegram account name/username after successful login, then queries Telegram for the server-reported session TTL and current session's creation/last-active dates. At startup, reports whether a saved session exists and when it was last modified. Telegram validates the saved authorization during connection; if Telegram rejects it as expired or revoked, the CLI reports that the user should sign in again. A missing saved session prompts for a phone number interactively unless `TELEGRAM_PHONE` is configured. Verification code, registration name, and two-step verification prompts are interactive; no separate login/register menu item is needed.
+- Channel post counts and duplicate checks operate together on a channel found in the account's main or Archive folder, scanning its accessible history once. Duplicate detection groups repeated normalized text/captions and displays matching post IDs; it does not compare media contents. Results only cover message history Telegram makes accessible to the account.
 - Writes channels with public usernames to `non_archived_channels_links.txt` and `archived_channels_links.txt`, respectively.
 - Writes channels without public usernames, including their IDs, to `non_archived_channels_without_links.txt` and `archived_channels_without_links.txt`, respectively. These lists are informational; private invite links are not requested or saved.
 - Creates `channels_activity_report.csv` with each channel's folder, activity group, ID, public link when available, membership date, last message date when available, and Telegram's unread-message count.
@@ -69,7 +72,7 @@ The four channel lists and `channels_activity_report.csv` are written to the use
 
 Leaving a channel removes it from the account. Access afterwards may depend on its public username or a valid invite link; a private channel ID alone is not enough to rejoin. Enabling leave calls by uncommenting code could therefore cause loss of access without a reliable way back. Any future leave feature must verify that a return link has been saved, exclude channels without one, and ask for explicit confirmation.
 
-The WTelegram session file contains authentication data equivalent to an active login. The application stores it outside the repository, restricts Unix file permissions to the current user, and reuses it across runs. Do not share or commit it. Use Telegram's Devices settings to revoke the session if it is no longer needed or you do not recognize it.
+The WTelegram session file contains authentication keys and state equivalent to an active login. The application stores it at `WTelegram.session` under the user's local application-data directory (`TelegramChannelManager`), restricts Unix file permissions to the current user, and reuses it across runs. The old build-output path `src/TelegramChannelManager.Cli/bin/WTelegram.session` is migrated automatically if the new session file does not yet exist. Its timestamp is informational only: file modification time is not a reliable proxy for Telegram's last activity or authorization expiry. Telegram's [API exposes an authorization TTL in days](https://core.telegram.org/constructor/account.authorizations) and per-session creation/activity dates through [account.getAuthorizations](https://core.telegram.org/method/account.getAuthorizations); the app displays those values after login. The API calls the TTL the session TTL but does not establish that a local file's age can be compared to it; the server remains authoritative about whether a session is valid. A local age-based cutoff should not label a session expired. Telegram Devices can be used to revoke an authorization. Do not share or commit this sensitive file.
 
 The log file is also stored outside the repository and may contain diagnostic details. Review it before sharing. Verification codes and API credentials are not intentionally logged.
 

@@ -16,12 +16,19 @@ try
     logger = new RunLogger(GetLogPath(), verbosity);
     Helpers.Log = logger.Telegram;
 
+    Console.WriteLine(File.Exists(sessionPath)
+        ? $"Saved Telegram session found: {sessionPath} (last modified {File.GetLastWriteTime(sessionPath).ToLocalTime():g}). Telegram will validate it when connecting."
+        : $"No saved Telegram session found at {sessionPath}. Sign-in is required; have your phone and verification details ready.");
+
     string? Config(string what) => what switch
     {
         "api_id" => Environment.GetEnvironmentVariable("TELEGRAM_API_ID") ?? throw new InvalidOperationException("TELEGRAM_API_ID is not set. Configure it in process environment, .env, or .env.local."),
         "api_hash" => Environment.GetEnvironmentVariable("TELEGRAM_API_HASH") ?? throw new InvalidOperationException("TELEGRAM_API_HASH is not set. Configure it in process environment, .env, or .env.local."),
-        "phone_number" => Environment.GetEnvironmentVariable("TELEGRAM_PHONE") ?? throw new InvalidOperationException("TELEGRAM_PHONE is not set. Configure it in process environment, .env, or .env.local."),
+        "phone_number" => GetPhoneNumber(),
         "verification_code" => ReadConsoleValue("Enter verification code:"),
+        "first_name" => ReadConsoleValue("Enter first name to complete Telegram account registration:"),
+        "last_name" => ReadConsoleValue("Enter last name to complete Telegram account registration:"),
+        "password" => ReadConsoleValue("Enter Telegram two-step verification password:"),
         "device_model" => GetConfiguredDeviceModel(),
         "app_version" => "1.0.0",
         "system_version" => $"{RuntimeInformation.OSDescription}; .NET {Environment.Version}",
@@ -31,36 +38,19 @@ try
 
     await using var client = new Client(Config);
     logger.Information("Signing in to Telegram.");
-    await client.LoginUserIfNeeded();
+    User currentUser = await client.LoginUserIfNeeded();
     SecureSessionFile(sessionPath);
 
-    string outputDirectory = Path.Combine(GetApplicationDataDirectory(), "Reports");
-    Directory.CreateDirectory(outputDirectory);
-    SecureSessionDirectory(outputDirectory);
-    logger.Debug("Loading channels from the main (non-archived) folder.");
-    var mainDialogs = await client.Messages_GetAllDialogs(folder_id: 0);
-    var mainChannels = GetChannelsInFolder(mainDialogs);
-    await WriteChannelListsAsync(mainChannels, "non_archived_channels", outputDirectory, logger);
-    var activityEntries = mainChannels
-        .Select(entry => (Folder: "Main", Entry: entry))
-        .ToList();
-
-    logger.Debug("Loading channels from the Archive folder.");
-    var archivedDialogs = await client.Messages_GetAllDialogs(folder_id: 1);
-    var archivedChannels = GetChannelsInFolder(archivedDialogs);
-    await WriteChannelListsAsync(archivedChannels, "archived_channels", outputDirectory, logger);
-    activityEntries.AddRange(archivedChannels.Select(entry => (Folder: "Archive", Entry: entry)));
-
-    string activityReportPath = Path.Combine(outputDirectory, "channels_activity_report.csv");
-    await WriteActivityReportAsync(activityEntries, activityReportPath, DateTime.UtcNow);
-    SecureSessionFile(activityReportPath);
-    logger.Information($"Channel activity report saved to: {activityReportPath}");
-
-    logger.Information("Analysis completed. No channels were left.");
+    Console.WriteLine($"Signed in to Telegram as {GetDisplayName(currentUser)} (user ID {currentUser.id}).");
+    await PrintCurrentSessionInfoAsync(client);
+    await RunMenuAsync(client, logger);
 }
 catch (RpcException ex)
 {
-    ReportError(logger, $"Telegram API or authentication error: {ex.Message}");
+    string message = IsSessionAuthenticationError(ex.Message)
+        ? $"Telegram rejected the saved authorization: {ex.Message} Sign in again; if it keeps failing, revoke this app session in Telegram Devices and retry."
+        : $"Telegram API or authentication error: {ex.Message}";
+    ReportError(logger, message);
     Environment.ExitCode = 1;
 }
 catch (SocketException ex)
@@ -110,6 +100,222 @@ static void ReportError(RunLogger? logger, string message)
     else
         logger.Error(message);
 }
+
+static async Task RunMenuAsync(Client client, RunLogger logger)
+{
+    while (true)
+    {
+        Console.WriteLine();
+        Console.WriteLine("Choose an action:");
+        Console.WriteLine("1. Analyze a specific channel (post count and duplicate text posts)");
+        Console.WriteLine("2. Export channel lists and activity report");
+        Console.WriteLine("0. Exit");
+        Console.Write("Selection: ");
+
+        string? selection = Console.ReadLine()?.Trim();
+        switch (selection)
+        {
+            case "1":
+                await AnalyzeChannelAsync(client, logger);
+                break;
+            case "2":
+                await ExportChannelListsAsync(client, logger);
+                break;
+            case "0":
+            case null:
+                Console.WriteLine("Goodbye.");
+                return;
+            default:
+                Console.WriteLine("Choose 1, 2, or 0.");
+                break;
+        }
+    }
+}
+
+static async Task AnalyzeChannelAsync(Client client, RunLogger logger)
+{
+    var channels = await LoadChannelsAsync(client, logger);
+    if (channels.Length == 0)
+    {
+        Console.WriteLine("No channels were found in the main or Archive folders.");
+        return;
+    }
+
+    Console.Write("Enter a channel @username, public t.me link, exact title, or numeric channel ID: ");
+    string identifier = Console.ReadLine()?.Trim() ?? "";
+    var matches = FindChannels(channels, identifier);
+    if (matches.Length == 0)
+    {
+        Console.WriteLine("No matching channel was found in your main or Archive folders.");
+        return;
+    }
+    if (matches.Length > 1)
+    {
+        Console.WriteLine("That title matches more than one channel. Retry using its @username or numeric channel ID.");
+        return;
+    }
+
+    var selected = matches[0];
+    var peer = new InputPeerChannel(selected.Channel.id, selected.Channel.access_hash);
+    Console.WriteLine("Scanning accessible channel history to count posts and detect duplicate text/captions.");
+    var analysis = await AnalyzeChannelHistoryAsync(client, peer);
+    Console.WriteLine($"Channel: {selected.Channel.title}");
+    Console.WriteLine(analysis.HasTelegramTotal
+        ? $"Posts reported by Telegram: {analysis.PostCount}"
+        : $"Posts found in accessible history: {analysis.PostCount}");
+    if (analysis.DuplicateGroups.Count == 0)
+    {
+        Console.WriteLine("No repeated text posts were found in the accessible history.");
+        return;
+    }
+
+    Console.WriteLine($"Found {analysis.DuplicateGroups.Count} repeated text group(s):");
+    foreach (var group in analysis.DuplicateGroups)
+        Console.WriteLine($"  Post IDs: {string.Join(", ", group.MessageIds)}");
+}
+
+static async Task<(int PostCount, bool HasTelegramTotal, List<(string Hash, List<int> MessageIds)> DuplicateGroups)> AnalyzeChannelHistoryAsync(
+    Client client,
+    InputPeerChannel peer)
+{
+    const int pageSize = 100;
+    int offsetId = 0;
+    int? reportedTotal = null;
+    var postsByHash = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+    var processedMessageIds = new HashSet<int>();
+
+    while (true)
+    {
+        var history = await client.Messages_GetHistory(peer, offsetId, default, 0, pageSize, 0, 0, 0);
+        reportedTotal ??= history switch
+        {
+            Messages_MessagesSlice slice => slice.count,
+            Messages_ChannelMessages channelMessages => channelMessages.count,
+            _ => null
+        };
+        Message[] messages = history.Messages.OfType<Message>().ToArray();
+        if (messages.Length == 0)
+            break;
+
+        foreach (Message message in messages)
+        {
+            if (!processedMessageIds.Add(message.id))
+                continue;
+
+            string normalizedText = NormalizePostText(message.message);
+            if (normalizedText.Length == 0)
+                continue;
+
+            string hash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalizedText)));
+            if (!postsByHash.TryGetValue(hash, out var ids))
+                postsByHash.Add(hash, ids = []);
+            ids.Add(message.id);
+        }
+
+        int oldestId = messages.Min(message => message.id);
+        if (messages.Length < pageSize || oldestId <= 0 || (offsetId > 0 && oldestId >= offsetId))
+            break;
+        offsetId = oldestId;
+    }
+
+    var duplicateGroups = postsByHash
+        .Where(item => item.Value.Count > 1)
+        .Select(item => (item.Key, item.Value))
+        .ToList();
+    return (reportedTotal ?? processedMessageIds.Count, reportedTotal.HasValue, duplicateGroups);
+}
+
+static async Task PrintCurrentSessionInfoAsync(Client client)
+{
+    var accountAuthorizations = await client.Account_GetAuthorizations();
+    Authorization? currentAuthorization = accountAuthorizations.authorizations
+        .FirstOrDefault(authorization => authorization.flags.HasFlag(Authorization.Flags.current));
+
+    Console.WriteLine($"Telegram session TTL setting: {accountAuthorizations.authorization_ttl_days} day(s).");
+    if (currentAuthorization is null)
+    {
+        Console.WriteLine("Telegram did not identify the current device session in its session list.");
+        return;
+    }
+
+    Console.WriteLine($"Current session created: {currentAuthorization.date_created.ToLocalTime():g}; last active: {currentAuthorization.date_active.ToLocalTime():g}.");
+    Console.WriteLine("Session TTL is reported by Telegram; the local session-file timestamp is not used to decide whether it is expired.");
+}
+
+static string NormalizePostText(string? text) =>
+    string.IsNullOrWhiteSpace(text) ? "" : string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] FindChannels(
+    (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] channels,
+    string identifier)
+{
+    string value = identifier.Trim();
+    if (value.StartsWith("https://t.me/", StringComparison.OrdinalIgnoreCase))
+        value = value["https://t.me/".Length..].TrimEnd('/');
+    if (value.StartsWith('@'))
+        value = value[1..];
+
+    return long.TryParse(value, out long id)
+        ? channels.Where(entry => entry.Channel.id == id).ToArray()
+        : channels.Where(entry =>
+            string.Equals(entry.Channel.username, value, StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(entry.Channel.title, value, StringComparison.OrdinalIgnoreCase)).ToArray();
+}
+
+static async Task ExportChannelListsAsync(Client client, RunLogger logger)
+{
+    string outputDirectory = Path.Combine(GetApplicationDataDirectory(), "Reports");
+    Directory.CreateDirectory(outputDirectory);
+    SecureSessionDirectory(outputDirectory);
+
+    logger.Debug("Loading channels from the main (non-archived) folder.");
+    var mainChannels = GetChannelsInFolder(await client.Messages_GetAllDialogs(folder_id: 0));
+    await WriteChannelListsAsync(mainChannels, "non_archived_channels", outputDirectory, logger);
+    var activityEntries = mainChannels.Select(entry => (Folder: "Main", Entry: entry)).ToList();
+
+    logger.Debug("Loading channels from the Archive folder.");
+    var archivedChannels = GetChannelsInFolder(await client.Messages_GetAllDialogs(folder_id: 1));
+    await WriteChannelListsAsync(archivedChannels, "archived_channels", outputDirectory, logger);
+    activityEntries.AddRange(archivedChannels.Select(entry => (Folder: "Archive", Entry: entry)));
+
+    string activityReportPath = Path.Combine(outputDirectory, "channels_activity_report.csv");
+    await WriteActivityReportAsync(activityEntries, activityReportPath, DateTime.UtcNow);
+    SecureSessionFile(activityReportPath);
+    Console.WriteLine($"Channel lists and activity report saved under: {outputDirectory}");
+    logger.Information("Channel list export completed. No channels were left.");
+}
+
+static async Task<(Channel Channel, Dialog Dialog, DateTime? LastPostDate)[]> LoadChannelsAsync(Client client, RunLogger logger)
+{
+    logger.Debug("Loading channels from the main and Archive folders for selection.");
+    var main = GetChannelsInFolder(await client.Messages_GetAllDialogs(folder_id: 0));
+    var archived = GetChannelsInFolder(await client.Messages_GetAllDialogs(folder_id: 1));
+    return main.Concat(archived).GroupBy(entry => entry.Channel.id).Select(group => group.First()).ToArray();
+}
+
+static string GetDisplayName(User user)
+{
+    string name = string.Join(' ', new[] { user.first_name, user.last_name }.Where(part => !string.IsNullOrWhiteSpace(part)));
+    if (string.IsNullOrWhiteSpace(name))
+        name = "Telegram user";
+    if (!string.IsNullOrWhiteSpace(user.username))
+        name += $" (@{user.username})";
+    return name;
+}
+
+static string GetPhoneNumber()
+{
+    string? phoneNumber = Environment.GetEnvironmentVariable("TELEGRAM_PHONE");
+    return string.IsNullOrWhiteSpace(phoneNumber)
+        ? ReadConsoleValue("Enter your Telegram phone number with country code:")
+        : phoneNumber;
+}
+
+static bool IsSessionAuthenticationError(string message) =>
+    message.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase) ||
+    message.Contains("AUTH_KEY_INVALID", StringComparison.OrdinalIgnoreCase) ||
+    message.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase) ||
+    message.Contains("SESSION_EXPIRED", StringComparison.OrdinalIgnoreCase);
 
 static (Channel Channel, Dialog Dialog, DateTime? LastPostDate)[] GetChannelsInFolder(Messages_Dialogs dialogs)
 {
