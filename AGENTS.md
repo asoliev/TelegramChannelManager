@@ -34,4 +34,10 @@ dotnet run --project src/TelegramChannelManager.Cli/TelegramChannelManager.Cli.c
 
 Target framework and WTelegramClient version are configured in `src/TelegramChannelManager.Cli/TelegramChannelManager.Cli.csproj`.
 
+## Code change review
+
+- After every code change, review the complete final diff for correctness, edge cases, error handling, security/privacy, and consistency with related call sites before considering the task complete.
+- Run the smallest relevant build or tests after making fixes. If review finds an issue, fix it and repeat the review and validation.
+- For non-trivial changes, use the Code Review workflow as an additional independent pass; it is read-only, so address its actionable findings in the implementation and validate again. A review pass reduces risk but does not guarantee that every defect is found.
+
 The GitHub repository is currently `asoliev/MyTelegramCleaner`; the recommended repository name is `TelegramChannelManager`. Rename the remote repository in GitHub settings before changing the local `origin` URL.
